@@ -1,0 +1,141 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<meta name="mrbd-web-app-capable" content="yes">
+<meta name="description" content="Your live location as a blue dot on a north-up grid.">
+<title>Blue Dot</title>
+<link rel="icon" type="image/png" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAABWUlEQVR42u1ZwQ2DMAxMUAbpLt2kXaMSrdQ1GIVdugl98IkcE1m2SUCcfwhM7nwO2E4IAhuneZzmoLK9fYdwcgMBEAABEAABEACBnhbVhQoUaGioRpFC25Z2eu+yLPnl+7GEEGKMRydAcG/ddWSS2kBnH3ahMbRHb/TyV4DFcXsxT/6+jK9Rh+SOnoWe3yI0jByGZugrz1hyKXmhl0CvSKHW4ap/Ykv4t7x0ieSggA693ffCKZRrbQ9h/gZFFqGc7l5Oy9ulNt1zuUp93fNPJeRR+Tzve2xi8kvO/8dkXWxiLkhlhewVfnxGVSFs6WsiQLTW4SBeFy2n9Q1NjDH/nq7hFH5VS8XUXaVJgXJVSS45ondo6okOdSlYep2nEiwH+ba2z7Z8NrEOh8tkzm20uKIRdiRHnI0SZCyTE0ynS6ySihJNPQjgnBjnxDgnRgqBAAiAAAiAQBf7A+CEpDIw7JfAAAAAAElFTkSuQmCC">
+<style>
+  /* On the lens black gives off no light, so it is see-through. */
+  html, body { margin: 0; width: 100%; height: 100%; background: #000; color: #fff; overflow: hidden;
+    font: 600 26px/1.3 system-ui, -apple-system, Roboto, sans-serif; }
+  canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
+  #north { position: fixed; top: 20px; left: 0; right: 0; text-align: center; }
+  #foot { position: fixed; left: 24px; right: 24px; bottom: 24px; display: flex; justify-content: space-between; align-items: flex-end; }
+  #scale { width: 75px; border-bottom: 4px solid #fff; text-align: center; white-space: nowrap; padding-bottom: 4px; }
+  #note { text-align: right; }
+  #panel { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 28px; text-align: center; padding: 0 60px; }
+  #panel p { margin: 0; font-size: 30px; max-width: 460px; }
+  #buttons { display: flex; gap: 16px; }
+  button { font: inherit; font-size: 28px; color: #fff; background: #23272e; border: 4px solid transparent; border-radius: 40px; padding: 16px 32px; }
+  button:focus { outline: none; background: #0a64d8; border-color: #fff; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<canvas id="map" role="img" aria-label="Location grid"></canvas>
+<div id="north" hidden>N</div>
+<div id="foot" hidden><div id="scale"></div><div id="note" role="status"></div></div>
+<div id="panel"><p id="msg">See where you are</p>
+  <div id="buttons"><button id="go">Show my location</button><button id="demo" hidden>Demo</button></div></div>
+<script>
+const $ = id => document.getElementById(id), canvas = $("map"), g = canvas.getContext("2d");
+const CELL = 75;                 // pixels in one grid square
+const STALE_MS = 60000;          // after this the dot turns hollow
+const US = /-(US|LR|MM)$/i.test(navigator.language || "en-US");
+const STEPS = US               // [meters in one square, label]
+  ? [[15.24, "50 ft"], [30.48, "100 ft"], [76.2, "250 ft"], [152.4, "500 ft"], [402.336, "¼ mi"], [804.672, "½ mi"], [1609.344, "1 mi"], [8046.72, "5 mi"]]
+  : [[10, "10 m"], [25, "25 m"], [50, "50 m"], [100, "100 m"], [250, "250 m"], [500, "500 m"], [1000, "1 km"], [5000, "5 km"]];
+let step = 2, watch = null, demo = null, running = false, isDemo = false;
+let fix = null;                  // { x, y, accuracy, at }: meters
+let shown = null, frame = 0, lonScale = null, hintUntil = 0;
+
+function onFix(p) {
+  const { latitude, longitude, accuracy } = p.coords;
+  lonScale ??= Math.cos(latitude * Math.PI / 180);   // fixed once, so the grid stays put while you move
+  fix = { x: longitude * 111320 * lonScale, y: latitude * 111320, accuracy, at: p.timestamp || Date.now() };
+  if (!shown || Math.hypot(fix.x - shown.x, fix.y - shown.y) > STEPS[step][0] * 6) shown = { x: fix.x, y: fix.y };
+  if (!$("panel").hidden) { $("panel").hidden = true; $("north").hidden = $("foot").hidden = false; hintUntil = Date.now() + 6000; }
+  kick();
+}
+function onError(e) {
+  if (e.code === 1) { stop(); running = false; ask("Location is turned off for this app.", true); }
+  else if (!fix) ask("Can't find your location yet.", true);
+  // with an earlier fix, keep it: it turns hollow by itself once it is old
+}
+function ask(text, failed) {
+  fix = shown = null;
+  $("panel").hidden = false; $("north").hidden = $("foot").hidden = true;
+  $("msg").textContent = text; $("go").hidden = false; $("buttons").hidden = false;
+  $("go").textContent = failed ? "Try again" : "Show my location"; $("demo").hidden = !failed;
+  $("go").focus(); draw();
+}
+function stop() {
+  if (watch !== null) navigator.geolocation.clearWatch(watch);
+  clearInterval(demo); watch = demo = null;
+}
+function start() {
+  stop(); running = true;
+  if (isDemo) {
+    let t = 0; const walk = () => { t++; onFix({ coords: { latitude: 40 + t * 1.2e-5, longitude: -100 + Math.sin(t / 12) * 2e-4, accuracy: 18 } }); };
+    walk(); demo = setInterval(walk, 1000); return;
+  }
+  if (!navigator.geolocation) return ask("This device has no location.", true);
+  if (!fix) { $("msg").textContent = "Finding you…"; $("buttons").hidden = true; }
+  watch = navigator.geolocation.watchPosition(onFix, onError, { enableHighAccuracy: true, maximumAge: 5000, timeout: 20000 });
+}
+
+function kick() { if (!frame) frame = setTimeout(tick, 33); }   // the lens runs at 30 Hz
+function tick() {
+  frame = 0; if (!fix) return;
+  shown.x += (fix.x - shown.x) * 0.2; shown.y += (fix.y - shown.y) * 0.2;
+  draw();
+  if (Math.hypot(fix.x - shown.x, fix.y - shown.y) * CELL / STEPS[step][0] > 0.3) kick();
+}
+function draw() {
+  const w = innerWidth, h = innerHeight, r = Math.min(devicePixelRatio || 1, 3);
+  if (canvas.width !== w * r || canvas.height !== h * r) { canvas.width = w * r; canvas.height = h * r; }
+  g.setTransform(r, 0, 0, r, 0, 0); g.clearRect(0, 0, w, h);
+  if (!fix) return;
+  const [meters, label] = STEPS[step], cx = w / 2, cy = h / 2, k = CELL / meters;
+  const lines = (center, size, vertical) => {
+    const first = Math.ceil(center / meters - size / 2 / CELL), last = Math.floor(center / meters + size / 2 / CELL);
+    for (let i = first; i <= last; i++) {
+      const major = i % 4 === 0, d = (i * meters - center) * k, p = Math.round(vertical ? cx + d : cy - d);
+      g.strokeStyle = major ? "#7f9dbd" : "#3d5168"; g.lineWidth = major ? 3 : 2;
+      g.beginPath(); vertical ? (g.moveTo(p, 0), g.lineTo(p, h)) : (g.moveTo(0, p), g.lineTo(w, p)); g.stroke();
+    }
+  };
+  lines(shown.x, w, true); lines(shown.y, h, false);
+  // keep the words clear of the lines
+  g.clearRect(cx - 24, 14, 48, 46); g.clearRect(14, h - 74, 110, 64);
+  const old = Date.now() - fix.at > STALE_MS, halo = Math.min(fix.accuracy * k, Math.hypot(w, h));
+  if (halo > 22) { g.fillStyle = old ? "rgba(160,170,180,.16)" : "rgba(40,130,255,.28)"; g.beginPath(); g.arc(cx, cy, halo, 0, 7); g.fill(); }
+  g.beginPath(); g.arc(cx, cy, 19, 0, 7); g.fillStyle = "#fff"; g.fill();
+  g.beginPath(); g.arc(cx, cy, 14, 0, 7); g.fillStyle = old ? "#000" : "#1f7bff"; g.fill();
+  $("scale").textContent = label;
+  const mins = Math.max(1, Math.round((Date.now() - fix.at) / 60000));
+  const text = old ? "Last seen " + mins + " min ago" : isDemo ? "Demo" : Date.now() < hintUntil ? "Swipe up or down to zoom" : "";
+  $("note").textContent = text;
+  if (text) { g.font = "600 26px system-ui, -apple-system, Roboto, sans-serif"; const tw = g.measureText(text).width; g.clearRect(w - 34 - tw, h - 68, tw + 20, 56); }
+}
+
+addEventListener("keydown", e => {
+  if (!$("panel").hidden) {
+    if (e.key === "ArrowLeft" || e.key === "ArrowUp") { $("go").focus(); e.preventDefault(); }
+    if ((e.key === "ArrowRight" || e.key === "ArrowDown") && !$("demo").hidden) { $("demo").focus(); e.preventDefault(); }
+    return;
+  }
+  const d = e.key === "ArrowUp" ? -1 : e.key === "ArrowDown" ? 1 : 0;   // up: closer, down: farther
+  if (d) { step = Math.max(0, Math.min(STEPS.length - 1, step + d)); e.preventDefault(); draw(); }
+});
+// On a phone or computer: tap the top half to get closer, the bottom half to go farther
+canvas.addEventListener("click", e => { if (fix) { step = Math.max(0, Math.min(STEPS.length - 1, step + (e.clientY < innerHeight / 2 ? -1 : 1))); draw(); } });
+$("go").onclick = () => { isDemo = false; lonScale = null; start(); };
+$("demo").onclick = () => { isDemo = true; lonScale = null; start(); };
+// Use no location while the app is not on the lens
+document.addEventListener("visibilitychange", () => { if (document.hidden) stop(); else if (running) start(); });
+addEventListener("resize", draw);
+setInterval(() => {
+  if (!fix || document.hidden) return;
+  // standing still can bring no new reading, so ask again before the dot counts as old
+  if (watch !== null && Date.now() - fix.at > 15000) navigator.geolocation.getCurrentPosition(onFix, () => {}, { enableHighAccuracy: true, maximumAge: 0, timeout: 9000 });
+  draw();
+}, 5000);
+$("go").focus();
+navigator.permissions?.query({ name: "geolocation" }).then(p => { if (p.state === "granted" && !running) start(); }).catch(() => {});
+</script>
+</body>
+</html>
